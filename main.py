@@ -2,6 +2,8 @@ import pygame, math, os, random, sys, time
 from operator import sub
 from pathlib import Path
 from pygame.locals import *
+import cv2
+import numpy as np
 from hand_controller import HandController
 
 pygame.mixer.pre_init(44100, -16, 2, 2048)
@@ -26,6 +28,7 @@ save_number = 0
 main_menu = True
 load_game_menu = False
 game_running = False
+calibrating = False
 escape_menu = False
 win_screen = False
 fade_out = False
@@ -41,8 +44,13 @@ enemies = []
 
 # Hand controller (MediaPipe)
 _model_path = Path(__file__).resolve().parent.parent / "Pygame-Platformer-Shooter" / "hand_landmarker.task"
-hand_ctrl = HandController(str(_model_path), camera=0, show_preview=True)
+hand_ctrl = HandController(str(_model_path), camera=0)
 hand_ctrl.start()
+
+# PiP settings
+PIP_WIDTH = 320
+PIP_HEIGHT = 240
+PIP_MARGIN = 20  # from top-right corner of the 1920x1080 display
 
 # Load Images
 cursor = pygame.transform.scale(pygame.image.load('data/images/cursor.png'), (32, 32)).convert()
@@ -658,6 +666,83 @@ def play_win_music():
     pygame.mixer.music.play(-1)
     pygame.mixer.music.set_volume(0.4)
 
+def get_pip_surface():
+    """Convert the latest camera frame from hand_ctrl into a pygame Surface."""
+    frame = hand_ctrl.get_pip_frame()
+    if frame is None:
+        return None
+    # frame is RGB numpy array (h, w, 3)
+    # Resize to PiP dimensions
+    h, w = frame.shape[:2]
+    # pygame.surfarray expects (width, height, 3) — axes swapped from numpy (h, w, 3)
+    small = cv2.resize(frame, (PIP_WIDTH, PIP_HEIGHT))
+    # numpy (H, W, 3) -> transpose to (W, H, 3) for surfarray
+    surf = pygame.surfarray.make_surface(np.transpose(small, (1, 0, 2)))
+    return surf
+
+def draw_pip(target_surface):
+    """Draw the webcam PiP overlay onto the given surface."""
+    pip = get_pip_surface()
+    if pip is None:
+        return
+    x = 1920 - PIP_WIDTH - PIP_MARGIN
+    y = PIP_MARGIN
+    # Border
+    pygame.draw.rect(target_surface, (255, 255, 255),
+                     (x - 2, y - 2, PIP_WIDTH + 4, PIP_HEIGHT + 4), 2)
+    target_surface.blit(pip, (x, y))
+
+def draw_calibration_screen():
+    """Draw the calibration UI."""
+    display.fill((30, 30, 50))
+
+    # Webcam feed (large, centred)
+    frame = hand_ctrl.get_pip_frame()
+    if frame is not None:
+        cam_w, cam_h = 640, 480
+        small = cv2.resize(frame, (cam_w, cam_h))
+        surf = pygame.surfarray.make_surface(np.transpose(small, (1, 0, 2)))
+        display.blit(surf, ((1920 - cam_w) // 2, (1080 - cam_h) // 2 - 40))
+
+    # Instructions
+    title = title_font.render("Hand Calibration", 1, (255, 255, 255))
+    display.blit(title, (1920 // 2 - title.get_width() // 2, 40))
+
+    inst1 = pixel_font.render("Move your hand to the LEFT and RIGHT edges", 1, (200, 200, 200))
+    inst2 = pixel_font.render("of your comfortable range, then press SPACE to confirm.", 1, (200, 200, 200))
+    display.blit(inst1, (1920 // 2 - inst1.get_width() // 2, 140))
+    display.blit(inst2, (1920 // 2 - inst2.get_width() // 2, 180))
+
+    # Progress bar showing recorded range
+    min_x, max_x = hand_ctrl.get_calibration_progress()
+    bar_w = 600
+    bar_h = 30
+    bar_x = (1920 - bar_w) // 2
+    bar_y = 1080 - 180
+    pygame.draw.rect(display, (80, 80, 80), (bar_x, bar_y, bar_w, bar_h))
+    if max_x > min_x:
+        fill_x = bar_x + int(min_x * bar_w)
+        fill_w = int((max_x - min_x) * bar_w)
+        pygame.draw.rect(display, (0, 200, 100), (fill_x, bar_y, fill_w, bar_h))
+    pygame.draw.rect(display, (255, 255, 255), (bar_x, bar_y, bar_w, bar_h), 2)
+
+    range_text = pixel_font.render(f"Range: {max_x - min_x:.0%} of frame", 1, (180, 180, 180))
+    display.blit(range_text, (1920 // 2 - range_text.get_width() // 2, bar_y + 40))
+
+    # Hand status
+    state = hand_ctrl.get_state()
+    if state.hand_detected:
+        status_text = pixel_font.render("Hand detected", 1, (0, 255, 100))
+    else:
+        status_text = pixel_font.render("No hand detected - show your hand to the camera", 1, (255, 80, 80))
+    display.blit(status_text, (1920 // 2 - status_text.get_width() // 2, bar_y + 80))
+
+    skip_text = pixel_font.render("Press ESC to skip calibration", 1, (120, 120, 120))
+    display.blit(skip_text, (1920 // 2 - skip_text.get_width() // 2, 1080 - 50))
+
+    screen.blit(pygame.transform.scale(display, WINDOW_SIZE), (0, 0))
+    pygame.display.update()
+
 def draw_main_menu():
     display.fill((180, 235, 235))
 
@@ -776,6 +861,9 @@ def draw():
         if fade_alpha <= 0:
             fade_in = False
 
+    # Webcam PiP overlay
+    draw_pip(display)
+
     screen.blit(pygame.transform.scale(display, WINDOW_SIZE), (0, 0))
 
     update_cursor(pygame.mouse.get_pos())
@@ -825,10 +913,14 @@ while True:
                                 f.close()
                                 save_number = len(save_data) - 1
                                 player.change_level('Tutorial')
-                                game_running = True
                                 main_menu = False
                                 select_sound.play()
-                                play_bgmusic()
+                                if not hand_ctrl.calibrated:
+                                    calibrating = True
+                                    hand_ctrl.start_calibration()
+                                else:
+                                    game_running = True
+                                    play_bgmusic()
                     if load_game_button.is_over():
                         load_game_menu = True
                         main_menu = False
@@ -875,9 +967,13 @@ while True:
                             save_data = get_saves()
                             player.change_level(save_data[save_number])
                             load_game_menu = False
-                            game_running = True
                             select_sound.play()
-                            play_bgmusic()
+                            if not hand_ctrl.calibrated:
+                                calibrating = True
+                                hand_ctrl.start_calibration()
+                            else:
+                                game_running = True
+                                play_bgmusic()
                     for i, button in enumerate(delete_save_buttons):
                         if button.is_over():
                             select_sound.play()
@@ -897,6 +993,25 @@ while True:
             button.update()
         back_button.update()
         draw_load_game_menu()
+
+    if calibrating:
+        for event in pygame.event.get():
+            if event.type == QUIT:
+                pygame.quit()
+                sys.exit()
+            if event.type == KEYDOWN:
+                if event.key == pygame.K_SPACE:
+                    hand_ctrl.finish_calibration()
+                    calibrating = False
+                    game_running = True
+                    play_bgmusic()
+                if event.key == pygame.K_ESCAPE:
+                    # Skip calibration, use defaults
+                    hand_ctrl.finish_calibration()
+                    calibrating = False
+                    game_running = True
+                    play_bgmusic()
+        draw_calibration_screen()
 
     if escape_menu:
         resume_button = Button(710, 265, 500, 150, (50, 200, 50), "Resume Game", (0, 0, 0), pixel_font_large)
@@ -1167,4 +1282,3 @@ while True:
         player.update()
         gun.update()
         draw()
-
