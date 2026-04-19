@@ -5,6 +5,7 @@ from pygame.locals import *
 import cv2
 import numpy as np
 from hand_controller import HandController
+from yolo_detector import YOLODetector
 
 pygame.mixer.pre_init(44100, -16, 2, 2048)
 pygame.init()
@@ -42,10 +43,38 @@ tile_rects = []
 particles = []
 enemies = []
 
-# Hand controller (MediaPipe)
-_model_path = Path(__file__).resolve().parent.parent / "Pygame-Platformer-Shooter" / "hand_landmarker.task"
-hand_ctrl = HandController(str(_model_path), camera=0)
+# Special ability - Burst (8 directions)
+burst_active = False
+burst_timer = 0.0
+burst_duration = 2.0  # 2 seconds
+burst_cooldown = 0.0
+burst_cooldown_max = 15.0  # 15 seconds
+burst_fire_rate = 0.1  # fire every 0.1 seconds
+burst_last_fire = 0.0
+
+# Hand controller (MediaPipe) and YOLO detector (shared camera)
+_model_path = "hand_landmarker.task"
+
+# Initialize YOLO detector first (no camera)
+try:
+    yolo_detector = YOLODetector("best.pt", confidence_threshold=0.5)
+    yolo_enabled = True
+except FileNotFoundError:
+    print("[WARNING] best.pt not found - YOLO burst trigger disabled")
+    yolo_detector = None
+    yolo_enabled = False
+
+# Initialize hand controller with frame callback to share frames with YOLO
+def share_frame_with_yolo(frame):
+    if yolo_enabled and yolo_detector is not None:
+        yolo_detector.update_frame(frame)
+
+hand_ctrl = HandController(str(_model_path), camera=0, frame_callback=share_frame_with_yolo)
 hand_ctrl.start()
+
+# Start YOLO detector after hand controller
+if yolo_enabled and yolo_detector is not None:
+    yolo_detector.start()
 
 # PiP settings
 PIP_WIDTH = 320
@@ -666,6 +695,25 @@ def play_win_music():
     pygame.mixer.music.play(-1)
     pygame.mixer.music.set_volume(0.4)
 
+def fire_burst_8_directions():
+    """Fire projectiles in 8 directions (N, NE, E, SE, S, SW, W, NW)"""
+    global burst_last_fire
+    now = time.time()
+    if now - burst_last_fire < burst_fire_rate:
+        return
+    burst_last_fire = now
+    
+    # 8 directions: 0:E, 45:NE, 90:N, 135:NW, 180:W, 225:SW, 270:S, 315:SE
+    angles = [0, math.pi/4, math.pi/2, 3*math.pi/4, math.pi, 5*math.pi/4, 3*math.pi/2, 7*math.pi/4]
+    
+    for angle in angles:
+        if len(bullets) <= 40:  # Allow more bullets during burst
+            bullets.append(Projectile(
+                player.rect.centerx + 5, 
+                player.rect.centery + 35,
+                12, 22, 20, angle, projectile_img))  # Increased velocity from 14 to 22, radius 10->12, damage 15->20
+    shoot_sound.play()
+
 def get_pip_surface():
     """Convert the latest camera frame from hand_ctrl into a pygame Surface."""
     frame = hand_ctrl.get_pip_frame()
@@ -825,6 +873,25 @@ def draw():
     display.blit(level_text, (30, 30))
     display.blit(time_text, (30, 60))
 
+    # Burst ability indicator
+    burst_bar_x, burst_bar_y = 30, 90
+    burst_bar_width = 200
+    burst_bar_height = 20
+    
+    if burst_active:
+        burst_status_text = pixel_font.render(f"BURST: {burst_timer:.1f}s", 1, (255, 200, 0))
+        burst_bar_color = (255, 100, 0)
+        progress = (burst_timer / burst_duration) * burst_bar_width
+    else:
+        burst_status_text = pixel_font.render(f"BURST [E]", 1, (0, 0, 0) if burst_cooldown <= 0 else (150, 150, 150))
+        burst_bar_color = (0, 200, 100) if burst_cooldown <= 0 else (200, 100, 100)
+        progress = (1 - burst_cooldown / burst_cooldown_max) * burst_bar_width if burst_cooldown > 0 else burst_bar_width
+    
+    display.blit(burst_status_text, (burst_bar_x, burst_bar_y))
+    pygame.draw.rect(display, (100, 100, 100), (burst_bar_x, burst_bar_y + 25, burst_bar_width, burst_bar_height))
+    pygame.draw.rect(display, burst_bar_color, (burst_bar_x, burst_bar_y + 25, progress, burst_bar_height))
+    pygame.draw.rect(display, (0, 0, 0), (burst_bar_x, burst_bar_y + 25, burst_bar_width, burst_bar_height), 1)
+
     def draw_escape_menu():
         resume_button = Button(710, 265, 500, 150, (50, 200, 50), "Resume Game", (0, 0, 0), pixel_font_large)
         main_menu_button = Button(710, 465, 500, 150, (75, 160, 173), "Go to Main Menu", (0, 0, 0), pixel_font_large)
@@ -873,6 +940,8 @@ def draw():
 # Ensure hand controller cleanup on exit
 import atexit
 atexit.register(hand_ctrl.stop)
+if yolo_detector is not None:
+    atexit.register(yolo_detector.stop)
 
 # Main Loop
 play_menu_music()
@@ -1106,6 +1175,11 @@ while True:
                 if event.key == pygame.K_SPACE or event.key == pygame.K_w:
                     if player.times_jumped < 2:
                         player.jumping = True
+                if event.key == pygame.K_e:  # Special ability
+                    if burst_cooldown <= 0:
+                        burst_active = True
+                        burst_timer = 0.0
+                        burst_cooldown = burst_cooldown_max
                 if event.key == pygame.K_f:
                     screen = pygame.display.set_mode(WINDOW_SIZE, pygame.FULLSCREEN)
                 if event.key == pygame.K_ESCAPE:
@@ -1197,6 +1271,28 @@ while True:
                 game_running = False
                 win_screen = True
                 play_win_music()
+
+    # Special ability - Burst update
+        if burst_cooldown > 0:
+            burst_cooldown -= dt / FPS
+        
+        if burst_active:
+            burst_timer += dt / FPS
+            fire_burst_8_directions()
+            if burst_timer >= burst_duration:
+                burst_active = False
+                burst_timer = 0.0
+        
+        # YOLO detection - auto trigger burst
+        if yolo_enabled and yolo_detector is not None:
+            if yolo_detector.consume_detection():
+                if burst_cooldown <= 0:
+                    burst_active = True
+                    burst_timer = 0.0
+                    burst_cooldown = burst_cooldown_max
+                    detections = yolo_detector.get_detections()
+                    if detections:
+                        print(f"[YOLO] Detected: {detections[0]['class_name']} ({detections[0]['confidence']:.2f}) - Burst triggered!")
 
     # player bullets
         for bullet in bullets:
