@@ -54,7 +54,7 @@ class HandState:
 class HandController:
     """Manages MediaPipe hand detection in a background thread."""
 
-    def __init__(self, model_path: str, camera: int = 0):
+    def __init__(self, model_path: str, camera: int = 0, frame_callback=None):
         self.model_path = Path(model_path)
         if not self.model_path.exists():
             raise FileNotFoundError(f"Model not found: {self.model_path}")
@@ -63,6 +63,7 @@ class HandController:
         self.state = HandState()
         self._running = False
         self._thread: threading.Thread | None = None
+        self.frame_callback = frame_callback  # Callback to share frames with YOLO
 
         # Tuning parameters
         self.dead_zone = 0.15          # center dead zone half-width (fraction of calibrated range)
@@ -247,6 +248,11 @@ class HandController:
                     break
 
                 frame = cv2.flip(frame, 1)  # mirror
+                
+                # Share frame with YOLO detector (raw frame, before annotation)
+                if self.frame_callback is not None:
+                    self.frame_callback(frame)
+                
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
                 timestamp_ms = int(time.time() * 1000)
